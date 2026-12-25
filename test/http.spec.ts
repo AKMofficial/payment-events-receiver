@@ -61,7 +61,7 @@ test('accepts a signed event sent as text or as a form', async () => {
 });
 
 test('refuses a body over 100 kB with 413', async () => {
-  expect(await send('x'.repeat(100 * 1024))).toBe(200);
+  expect(await send('x'.repeat(100 * 1024))).toBe(400);
   expect(await send('x'.repeat(100 * 1024 + 1))).toBe(413);
 });
 
@@ -86,4 +86,42 @@ describe('refuses with 401 a signature', () => {
     const response = await fetch(`${service}/webhooks/payments`, { method: 'POST' });
     expect(response.status).toBe(401);
   });
+});
+
+describe('refuses with 400 a signed body that is not an event', () => {
+  const valid = event('paid', newId('pay'));
+  const data = (change: object) => ({ ...valid, data: { ...valid.data, ...change } });
+  test.each([
+    ['broken JSON', '{"id":'],
+    ['null', 'null'],
+    ['no id', { ...valid, id: undefined }],
+    ['an empty id', { ...valid, id: '' }],
+    ['an id PostgreSQL cannot store', { ...valid, id: 'evt_\0' }],
+    ['an id that is not well-formed text', { ...valid, id: 'evt_\ud800' }],
+    ['an id too long to index', { ...valid, id: 'x'.repeat(256) }],
+    ['no type', { ...valid, type: undefined }],
+    ['a type PostgreSQL cannot store', { ...valid, type: 'payment.\0' }],
+    ['no time', { ...valid, created_at: undefined }],
+    ['30 February', { ...valid, created_at: '2026-02-30T10:15:30.000Z' }],
+    ['no data', { ...valid, data: undefined }],
+    ['no payment_id', data({ payment_id: undefined })],
+    ['a payment_id PostgreSQL cannot store', data({ payment_id: 'pay_\0' })],
+    ['no amount', data({ amount: undefined })],
+    ['an amount in text', data({ amount: '15075' })],
+    ['a fraction', data({ amount: 150.75 })],
+    ['a negative amount', data({ amount: -1 })],
+    ['an amount JSON cannot hold exactly', data({ amount: 2 ** 53 })],
+    ['no currency', data({ currency: undefined })],
+    ['a currency in small letters', data({ currency: 'sar' })],
+  ])('%s', async (_, body) => {
+    expect(await send(body)).toBe(400);
+  });
+});
+
+test('accepts what the provider may add later', async () => {
+  const paid = event('paid', newId('pay'));
+  expect(await send({ ...paid, livemode: true, data: { ...paid.data, fee: 1 } })).toBe(200);
+  expect(await send(event('disputed', newId('pay')))).toBe(200);
+  expect(await send({ ...event('verified', newId('pay')), data: { code: 'x' } })).toBe(200);
+  expect(await send({ ...event('settled', newId('pay')), data: [] })).toBe(200);
 });
