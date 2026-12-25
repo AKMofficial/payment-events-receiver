@@ -22,3 +22,7 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
+      - run: docker build --tag api .
+      # The tests do not start the image. No signature, so 401 means that it runs and answers.
+      - run: docker run -d -p 8080:8080 -e DATABASE_URL=postgresql://none -e WEBHOOK_SECRET=x api
+      - run: curl --retry 5 --retry-all-errors -s -o /dev/null -w '%{http_code}' -X POST localhost:8080/webhooks/payments | grep 401
