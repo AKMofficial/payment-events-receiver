@@ -54,6 +54,7 @@ async function startService(DATABASE_URL: string): Promise<string> {
 const newId = (prefix: string) => `${prefix}_${randomUUID()}`;
 const sign = (body: string) => createHmac('sha256', WEBHOOK_SECRET).update(body).digest('hex');
 
+/** Every event has the same created_at, so no test can pass by sorting on it. */
 function event(type: string, payment_id: string, amount = 15075, id = newId('evt')) {
   const created_at = '2026-12-22T10:15:30.000Z';
   return { id, type: `payment.${type}`, created_at, data: { payment_id, amount, currency: 'SAR' } };
@@ -65,23 +66,31 @@ async function send(event: unknown, { signature = '', to = serviceA } = {}): Pro
   return (await fetch(`${to}/webhooks/payments`, { method: 'POST', headers, body })).status;
 }
 
-const amounts = async (payment_id: string) =>
-  (
-    await db.query<{ amount: number }>('SELECT amount FROM payment_events WHERE payment_id = $1', [
-      payment_id,
-    ])
-  ).rows.map((row) => row.amount);
+/** The payment, or the status code when there is none. */
+async function payment(id: string, from = serviceA): Promise<unknown> {
+  const response = await fetch(`${from}/payments/${id}`);
+  return response.ok ? response.json() : response.status;
+}
 
-test('accepts a signature made by openssl', async () => {
+test('accepts a signature made by openssl and shows the payment', async () => {
   const body =
     '{"id":"evt_example","type":"payment.created","created_at":"2026-12-22T10:15:30.000Z","data":{"payment_id":"pay_example","amount":12550,"currency":"SAR"}}';
   const signature = '619748256dc43836b50647f10b77cd1d4177b68522b5e7a67bbb5a7f5af476b0';
   expect(await send(body, { signature })).toBe(200);
+  expect(await payment('pay_example')).toEqual({
+    payment_id: 'pay_example',
+    status: 'created',
+    amount: 12550,
+    refunded_amount: 0,
+    currency: 'SAR',
+  });
 });
 
 test('verifies the bytes as sent, not the parsed JSON', async () => {
-  const body = JSON.stringify(event('paid', newId('دفعة')), null, 2).replace('15075', '15075.0');
+  const id = newId('دفعة');
+  const body = JSON.stringify(event('paid', id), null, 2).replace('15075', '15075.0');
   expect(await send(body)).toBe(200);
+  expect(await payment(encodeURIComponent(id))).toMatchObject({ status: 'paid', amount: 15075 });
 });
 
 test('accepts a signed event sent as text or as a form', async () => {
@@ -115,7 +124,7 @@ describe('refuses with 401 and stores nothing: a signature', () => {
     const id = newId('pay');
     const body = JSON.stringify(event('paid', id));
     expect(await send(body, { signature: forge(body) })).toBe(401);
-    expect(await amounts(id)).toEqual([]);
+    expect(await payment(id)).toBe(404);
   });
 
   test('that is wrong, even when the body is not JSON', async () => {
@@ -159,34 +168,77 @@ describe('refuses with 400 a signed body that is not an event', () => {
 });
 
 test('accepts what the provider may add later', async () => {
-  const paid = event('paid', newId('pay'));
+  const id = newId('pay');
+  const paid = event('paid', id);
   expect(await send({ ...paid, livemode: true, data: { ...paid.data, fee: 1 } })).toBe(200);
-  expect(await send(event('disputed', newId('pay')))).toBe(200);
-  expect(await send({ ...event('verified', newId('pay')), data: { code: 'x' } })).toBe(200);
-  expect(await send({ ...event('settled', newId('pay')), data: [] })).toBe(200);
+  const before = await payment(id);
+  expect(await send(event('disputed', id, 1))).toBe(200);
+  expect(await send({ ...event('verified', id), data: { code: 'x' } })).toBe(200);
+  expect(await send({ ...event('settled', id), data: [] })).toBe(200);
+  expect(await payment(id)).toEqual(before);
+});
+
+test('stores an unknown event type, and does not guess a state from it', async () => {
+  const disputed = event('disputed', newId('pay'));
+  expect(await send(disputed)).toBe(200);
+  expect(await payment(disputed.data.payment_id)).toBe(404);
+  const { rowCount } = await db.query('SELECT 1 FROM payment_events WHERE id = $1', [disputed.id]);
+  expect(rowCount).toBe(1);
 });
 
 test('keeps the first body when an event id is used again', async () => {
   const id = newId('pay');
   const original = event('failed', id, 100);
   expect(await send(original)).toBe(200);
-  expect(await send(event('paid', id, 999, original.id))).toBe(200);
-  expect(await amounts(id)).toEqual([100]);
+  const other = newId('pay');
+  expect(await send(event('paid', other, 999, original.id))).toBe(200);
+  expect(await payment(id)).toMatchObject({ status: 'failed', amount: 100 });
+  expect(await payment(other)).toBe(404);
 });
 
-test('keeps an amount above 32 bits exact', async () => {
+test('keeps an amount above 32 bits exact, and its currency', async () => {
+  const paid = event('paid', newId('pay'), 3_000_000_000);
+  paid.data.currency = 'USD';
+  expect(await send(paid)).toBe(200);
+  expect(await payment(paid.data.payment_id)).toMatchObject({
+    amount: 3_000_000_000,
+    currency: 'USD',
+  });
+});
+
+test('of two paid events the later one counts, whichever arrives last', async () => {
   const id = newId('pay');
-  expect(await send(event('paid', id, 3_000_000_000))).toBe(200);
-  expect(await amounts(id)).toEqual([3_000_000_000]);
+  // One millisecond later, in another time zone. Its id sorts first, so only the time can decide.
+  const later = event('paid', id, 0, newId('a'));
+  later.created_at = '2026-12-22T07:15:30.001-03:00';
+  expect(await send(later)).toBe(200);
+  expect(await send(event('paid', id, 100))).toBe(200);
+  expect(await payment(id)).toMatchObject({ status: 'paid', amount: 0 });
 });
 
-test('copies of one event that reach two instances together are stored once', async () => {
+test.each([
+  ['with a null byte', '%00'],
+  ['with broken encoding', '%E0%A4%A'],
+  ['longer than an event can carry', 'x'.repeat(256)],
+])('answers 404 for a payment id %s', async (_, id) => {
+  expect(await payment(id)).toBe(404);
+});
+
+test('finds a payment by the longest id that an event can carry', async () => {
+  // 255 characters, but 469 in the units that a URL router counts.
+  const id = `${newId('pay')}/${'😀'.repeat(214)}`;
+  expect(await send(event('paid', id))).toBe(200);
+  expect(await payment(encodeURIComponent(id))).toMatchObject({ payment_id: id, status: 'paid' });
+});
+
+test('copies of one refund that reach two instances together count once', async () => {
+  // One round is not enough: the second instance still has to connect, so it arrives too late to race.
   for (let round = 0; round < 10; round++) {
     const id = newId('pay');
     const refund = event('refunded', id, 5000);
     const answers = await Promise.all([send(refund), send(refund, { to: serviceB })]);
     expect(answers).toEqual([200, 200]);
-    expect(await amounts(id)).toEqual([5000]);
+    expect(await payment(id)).toMatchObject({ amount: null, refunded_amount: 5000 });
   }
 });
 
@@ -196,6 +248,7 @@ describe('when the database fails', () => {
     const paid = event('paid', newId('pay'));
     expect(await send(paid, { to })).toBe(500);
     expect(await send(paid, { to })).toBe(500);
+    expect(await payment(paid.data.payment_id, to)).toBe(500);
   });
 
   test('keeps running after losing its idle connections', async () => {

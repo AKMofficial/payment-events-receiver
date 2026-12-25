@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Database } from './database.js';
-import { isKnownType, type PaymentEvent } from './payment-event.js';
+import { isKnownType, KNOWN_TYPES, type PaymentEvent } from './payment-event.js';
+import { type KnownEvent, paymentState } from './payment-state.js';
 
 @Injectable()
 export class PaymentsService {
@@ -21,5 +22,16 @@ export class PaymentsService {
     if (rowCount === 0) this.logger.log('duplicate event ignored', entry);
     else if (isKnownType(type)) this.logger.log('event accepted', entry);
     else this.logger.warn('unknown event type stored, without effect', entry);
+  }
+
+  async find(payment_id: string) {
+    const { rows } = await this.database.query<KnownEvent>(
+      `SELECT id, type, created_at, amount, currency
+       FROM payment_events
+       WHERE payment_id = $1 AND type = ANY ($2)`,
+      [payment_id, KNOWN_TYPES],
+    );
+    const state = paymentState(rows);
+    return state && { payment_id, ...state };
   }
 }

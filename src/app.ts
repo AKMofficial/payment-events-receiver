@@ -1,3 +1,4 @@
+import { maxHeaderSize } from 'node:http';
 import { ConsoleLogger, Module } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
@@ -26,10 +27,20 @@ class JsonLogger extends ConsoleLogger {
   }
 }
 
+type Reply = { code(status: number): { send(): unknown } };
+
 /** Nest's `rawBody` option parses first: broken JSON would get 400 before the signature check. */
 function rawBodyAdapter(): FastifyAdapter {
-  // An event has a few hundred bytes, and every byte is hashed before we know who sent it.
-  const adapter = new FastifyAdapter({ bodyLimit: 100 * 1024 });
+  const adapter = new FastifyAdapter({
+    // An event has a few hundred bytes, and every byte is hashed before we know who sent it.
+    bodyLimit: 100 * 1024,
+    // The default refuses ids over 100 characters. No URL is longer than this.
+    routerOptions: { maxParamLength: maxHeaderSize },
+    // The router's own refusals, such as a broken URL, name Fastify.
+    frameworkErrors: (_error: unknown, _request: unknown, reply: Reply) => {
+      reply.code(404).send();
+    },
+  });
   const server = adapter.getInstance();
   server.removeAllContentTypeParsers();
   server.addContentTypeParser('*', { parseAs: 'buffer' }, (_request, body, done) =>
