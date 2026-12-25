@@ -1,0 +1,89 @@
+import { createHmac, randomUUID } from 'node:crypto';
+import { afterAll, beforeAll, describe, expect, test } from 'vitest';
+import { createApp } from '../src/app.js';
+import { Config } from '../src/config.js';
+
+const WEBHOOK_SECRET = 'whsec_test';
+
+let service: string;
+const cleanup: (() => Promise<unknown>)[] = [];
+
+beforeAll(async () => {
+  service = await startService('postgresql://localhost/unused');
+});
+
+afterAll(async () => {
+  for (const step of cleanup.reverse()) await step();
+});
+
+async function startService(DATABASE_URL: string): Promise<string> {
+  process.env.NEST_LOG_LEVEL = 'fatal';
+  const app = await createApp(Config.parse({ DATABASE_URL, WEBHOOK_SECRET }));
+  await app.listen(0, '127.0.0.1');
+  cleanup.push(() => app.close());
+  return app.getUrl();
+}
+
+const newId = (prefix: string) => `${prefix}_${randomUUID()}`;
+const sign = (body: string) => createHmac('sha256', WEBHOOK_SECRET).update(body).digest('hex');
+
+function event(type: string, payment_id: string, amount = 15075, id = newId('evt')) {
+  const created_at = '2026-12-22T10:15:30.000Z';
+  return { id, type: `payment.${type}`, created_at, data: { payment_id, amount, currency: 'SAR' } };
+}
+
+async function send(event: unknown, { signature = '', to = service } = {}): Promise<number> {
+  const body = typeof event === 'string' ? event : JSON.stringify(event);
+  const headers = { 'content-type': 'application/json', 'x-signature': signature || sign(body) };
+  return (await fetch(`${to}/webhooks/payments`, { method: 'POST', headers, body })).status;
+}
+
+test('accepts a signature made by openssl', async () => {
+  const body =
+    '{"id":"evt_example","type":"payment.created","created_at":"2026-12-22T10:15:30.000Z","data":{"payment_id":"pay_example","amount":12550,"currency":"SAR"}}';
+  const signature = '619748256dc43836b50647f10b77cd1d4177b68522b5e7a67bbb5a7f5af476b0';
+  expect(await send(body, { signature })).toBe(200);
+});
+
+test('verifies the bytes as sent, not the parsed JSON', async () => {
+  const body = JSON.stringify(event('paid', newId('دفعة')), null, 2).replace('15075', '15075.0');
+  expect(await send(body)).toBe(200);
+});
+
+test('accepts a signed event sent as text or as a form', async () => {
+  const body = JSON.stringify(event('paid', newId('pay')));
+  for (const type of ['text/plain', 'application/x-www-form-urlencoded']) {
+    const headers = { 'content-type': type, 'x-signature': sign(body) };
+    const response = await fetch(`${service}/webhooks/payments`, { method: 'POST', headers, body });
+    expect(response.status, type).toBe(200);
+    expect(await response.json()).toEqual({ received: true });
+  }
+});
+
+test('refuses a body over 100 kB with 413', async () => {
+  expect(await send('x'.repeat(100 * 1024))).toBe(200);
+  expect(await send('x'.repeat(100 * 1024 + 1))).toBe(413);
+});
+
+describe('refuses with 401 a signature', () => {
+  test.each<[string, (body: string) => string]>([
+    ['that is too short', () => 'abc'],
+    ['of 64 characters but more bytes', () => 'é'.repeat(64)],
+    ['of another body', (body) => sign(`${body} `)],
+    ['in capitals', (body) => sign(body).toUpperCase()],
+    ['with a prefix', (body) => `sha256=${sign(body)}`],
+    ['with garbage after it', (body) => `${sign(body)}zz`],
+  ])('%s', async (_, forge) => {
+    const body = JSON.stringify(event('paid', newId('pay')));
+    expect(await send(body, { signature: forge(body) })).toBe(401);
+  });
+
+  test('that is wrong, even when the body is not JSON', async () => {
+    expect(await send('{"id":', { signature: sign('') })).toBe(401);
+  });
+
+  test('that is missing', async () => {
+    const response = await fetch(`${service}/webhooks/payments`, { method: 'POST' });
+    expect(response.status).toBe(401);
+  });
+});
