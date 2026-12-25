@@ -2,9 +2,11 @@ import { ConsoleLogger, Module } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { CONFIG, type Config } from './config.js';
+import { Database } from './database.js';
 import { PaymentsController } from './payments.controller.js';
+import { PaymentsService } from './payments.service.js';
 
-@Module({ controllers: [PaymentsController] })
+@Module({ controllers: [PaymentsController], providers: [Database, PaymentsService] })
 class AppModule {}
 
 const SEVERITY = {

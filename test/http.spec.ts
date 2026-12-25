@@ -1,20 +1,47 @@
+import { execFile } from 'node:child_process';
 import { createHmac, randomUUID } from 'node:crypto';
-import { afterAll, beforeAll, describe, expect, test } from 'vitest';
+import { promisify } from 'node:util';
+import { Client } from 'pg';
+import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
 import { createApp } from '../src/app.js';
 import { Config } from '../src/config.js';
+import { startPostgres } from './postgres.js';
 
 const WEBHOOK_SECRET = 'whsec_test';
 
-let service: string;
+// Two instances on one database, as on Cloud Run.
+let serviceA: string;
+let serviceB: string;
+let db: Client;
 const cleanup: (() => Promise<unknown>)[] = [];
 
 beforeAll(async () => {
-  service = await startService('postgresql://localhost/unused');
-});
+  let databaseUrl = process.env.TEST_DATABASE_URL;
+  if (!databaseUrl) {
+    const postgres = await startPostgres();
+    cleanup.push(postgres.stop);
+    databaseUrl = postgres.url;
+  }
+  await Promise.all([migrate(databaseUrl), migrate(databaseUrl)]);
+
+  // One connection, not a Pool: pool.end() returns before its connections are closed.
+  db = new Client(databaseUrl);
+  await db.connect();
+  cleanup.push(() => db.end());
+
+  const url = new URL(databaseUrl);
+  url.searchParams.set('application_name', 'under-test');
+  serviceA = await startService(url.href);
+  serviceB = await startService(url.href);
+}, 60_000);
 
 afterAll(async () => {
   for (const step of cleanup.reverse()) await step();
 });
+
+/** Runs the migration as its own process, as the deployment does. */
+const migrate = (DATABASE_URL: string) =>
+  promisify(execFile)(process.execPath, ['src/migrate.ts'], { env: { DATABASE_URL } });
 
 async function startService(DATABASE_URL: string): Promise<string> {
   process.env.NEST_LOG_LEVEL = 'fatal';
@@ -32,11 +59,18 @@ function event(type: string, payment_id: string, amount = 15075, id = newId('evt
   return { id, type: `payment.${type}`, created_at, data: { payment_id, amount, currency: 'SAR' } };
 }
 
-async function send(event: unknown, { signature = '', to = service } = {}): Promise<number> {
+async function send(event: unknown, { signature = '', to = serviceA } = {}): Promise<number> {
   const body = typeof event === 'string' ? event : JSON.stringify(event);
   const headers = { 'content-type': 'application/json', 'x-signature': signature || sign(body) };
   return (await fetch(`${to}/webhooks/payments`, { method: 'POST', headers, body })).status;
 }
+
+const amounts = async (payment_id: string) =>
+  (
+    await db.query<{ amount: number }>('SELECT amount FROM payment_events WHERE payment_id = $1', [
+      payment_id,
+    ])
+  ).rows.map((row) => row.amount);
 
 test('accepts a signature made by openssl', async () => {
   const body =
@@ -54,7 +88,11 @@ test('accepts a signed event sent as text or as a form', async () => {
   const body = JSON.stringify(event('paid', newId('pay')));
   for (const type of ['text/plain', 'application/x-www-form-urlencoded']) {
     const headers = { 'content-type': type, 'x-signature': sign(body) };
-    const response = await fetch(`${service}/webhooks/payments`, { method: 'POST', headers, body });
+    const response = await fetch(`${serviceA}/webhooks/payments`, {
+      method: 'POST',
+      headers,
+      body,
+    });
     expect(response.status, type).toBe(200);
     expect(await response.json()).toEqual({ received: true });
   }
@@ -65,7 +103,7 @@ test('refuses a body over 100 kB with 413', async () => {
   expect(await send('x'.repeat(100 * 1024 + 1))).toBe(413);
 });
 
-describe('refuses with 401 a signature', () => {
+describe('refuses with 401 and stores nothing: a signature', () => {
   test.each<[string, (body: string) => string]>([
     ['that is too short', () => 'abc'],
     ['of 64 characters but more bytes', () => 'é'.repeat(64)],
@@ -74,8 +112,10 @@ describe('refuses with 401 a signature', () => {
     ['with a prefix', (body) => `sha256=${sign(body)}`],
     ['with garbage after it', (body) => `${sign(body)}zz`],
   ])('%s', async (_, forge) => {
-    const body = JSON.stringify(event('paid', newId('pay')));
+    const id = newId('pay');
+    const body = JSON.stringify(event('paid', id));
     expect(await send(body, { signature: forge(body) })).toBe(401);
+    expect(await amounts(id)).toEqual([]);
   });
 
   test('that is wrong, even when the body is not JSON', async () => {
@@ -83,7 +123,7 @@ describe('refuses with 401 a signature', () => {
   });
 
   test('that is missing', async () => {
-    const response = await fetch(`${service}/webhooks/payments`, { method: 'POST' });
+    const response = await fetch(`${serviceA}/webhooks/payments`, { method: 'POST' });
     expect(response.status).toBe(401);
   });
 });
@@ -124,4 +164,46 @@ test('accepts what the provider may add later', async () => {
   expect(await send(event('disputed', newId('pay')))).toBe(200);
   expect(await send({ ...event('verified', newId('pay')), data: { code: 'x' } })).toBe(200);
   expect(await send({ ...event('settled', newId('pay')), data: [] })).toBe(200);
+});
+
+test('keeps the first body when an event id is used again', async () => {
+  const id = newId('pay');
+  const original = event('failed', id, 100);
+  expect(await send(original)).toBe(200);
+  expect(await send(event('paid', id, 999, original.id))).toBe(200);
+  expect(await amounts(id)).toEqual([100]);
+});
+
+test('keeps an amount above 32 bits exact', async () => {
+  const id = newId('pay');
+  expect(await send(event('paid', id, 3_000_000_000))).toBe(200);
+  expect(await amounts(id)).toEqual([3_000_000_000]);
+});
+
+test('copies of one event that reach two instances together are stored once', async () => {
+  for (let round = 0; round < 10; round++) {
+    const id = newId('pay');
+    const refund = event('refunded', id, 5000);
+    const answers = await Promise.all([send(refund), send(refund, { to: serviceB })]);
+    expect(answers).toEqual([200, 200]);
+    expect(await amounts(id)).toEqual([5000]);
+  }
+});
+
+describe('when the database fails', () => {
+  test('answers 500 every time, so that the provider sends the event again', async () => {
+    const to = await startService('postgresql://nobody@127.0.0.1:1/none');
+    const paid = event('paid', newId('pay'));
+    expect(await send(paid, { to })).toBe(500);
+    expect(await send(paid, { to })).toBe(500);
+  });
+
+  test('keeps running after losing its idle connections', async () => {
+    expect(await send(event('paid', newId('pay')))).toBe(200);
+    const { rowCount } = await db.query(
+      `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'under-test'`,
+    );
+    expect(rowCount).toBeGreaterThan(0);
+    await vi.waitFor(async () => expect(await send(event('paid', newId('pay')))).toBe(200));
+  });
 });
