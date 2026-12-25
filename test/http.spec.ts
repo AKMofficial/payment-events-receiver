@@ -7,7 +7,9 @@ import { createApp } from '../src/app.js';
 import { Config } from '../src/config.js';
 import { startPostgres } from './postgres.js';
 
-const WEBHOOK_SECRET = 'whsec_test';
+// SERVICE_URL=https://... WEBHOOK_SECRET=... pnpm test sends the same requests to a deployed service.
+const live = process.env.SERVICE_URL?.replace(/\/$/, '');
+const WEBHOOK_SECRET = (live && process.env.WEBHOOK_SECRET) || 'whsec_test';
 
 // Two instances on one database, as on Cloud Run.
 let serviceA: string;
@@ -16,6 +18,10 @@ let db: Client;
 const cleanup: (() => Promise<unknown>)[] = [];
 
 beforeAll(async () => {
+  if (live) {
+    serviceA = serviceB = live;
+    return;
+  }
   let databaseUrl = process.env.TEST_DATABASE_URL;
   if (!databaseUrl) {
     const postgres = await startPostgres();
@@ -72,7 +78,7 @@ async function payment(id: string, from = serviceA): Promise<unknown> {
   return response.ok ? response.json() : response.status;
 }
 
-test('accepts a signature made by openssl and shows the payment', async () => {
+test.skipIf(live)('accepts a signature made by openssl and shows the payment', async () => {
   const body =
     '{"id":"evt_example","type":"payment.created","created_at":"2026-12-22T10:15:30.000Z","data":{"payment_id":"pay_example","amount":12550,"currency":"SAR"}}';
   const signature = '619748256dc43836b50647f10b77cd1d4177b68522b5e7a67bbb5a7f5af476b0';
@@ -178,7 +184,7 @@ test('accepts what the provider may add later', async () => {
   expect(await payment(id)).toEqual(before);
 });
 
-test('stores an unknown event type, and does not guess a state from it', async () => {
+test.skipIf(live)('stores an unknown event type, and does not guess a state from it', async () => {
   const disputed = event('disputed', newId('pay'));
   expect(await send(disputed)).toBe(200);
   expect(await payment(disputed.data.payment_id)).toBe(404);
@@ -231,6 +237,38 @@ test('finds a payment by the longest id that an event can carry', async () => {
   expect(await payment(encodeURIComponent(id))).toMatchObject({ payment_id: id, status: 'paid' });
 });
 
+test('any order of arrival, every event delivered twice, ends in the same state', async () => {
+  const history: [string, number][] = [
+    ['created', 20000], // not the paid amount, so that losing the paid event shows
+    ['failed', 20000],
+    ['paid', 15075],
+    ['refunded', 5000],
+    ['refunded', 10075],
+  ];
+  const answers = await Promise.all(
+    permutations(history).map(async (order) => {
+      const id = newId('pay');
+      for (const [type, amount] of order) {
+        const delivery = event(type, id, amount);
+        expect(await send(delivery)).toBe(200);
+        expect(await send(delivery)).toBe(200);
+      }
+      return payment(id);
+    }),
+  );
+  expect(answers).toHaveLength(120);
+  for (const answer of answers) {
+    expect(answer).toMatchObject({ status: 'refunded', amount: 15075, refunded_amount: 15075 });
+  }
+});
+
+function permutations<T>(list: T[]): T[][] {
+  if (list.length < 2) return [list];
+  return list.flatMap((item, index) =>
+    permutations(list.toSpliced(index, 1)).map((rest) => [item, ...rest]),
+  );
+}
+
 test('copies of one refund that reach two instances together count once', async () => {
   // One round is not enough: the second instance still has to connect, so it arrives too late to race.
   for (let round = 0; round < 10; round++) {
@@ -242,7 +280,18 @@ test('copies of one refund that reach two instances together count once', async 
   }
 });
 
-describe('when the database fails', () => {
+test('different refunds that reach two instances together all count', async () => {
+  const id = newId('pay');
+  const refunds = Array.from({ length: 20 }, () => event('refunded', id, 100));
+  await Promise.all(
+    refunds.map(async (refund, index) => {
+      expect(await send(refund, { to: index % 2 ? serviceA : serviceB })).toBe(200);
+    }),
+  );
+  expect(await payment(id)).toMatchObject({ status: 'partially_refunded', refunded_amount: 2000 });
+});
+
+describe.skipIf(live)('when the database fails', () => {
   test('answers 500 every time, so that the provider sends the event again', async () => {
     const to = await startService('postgresql://nobody@127.0.0.1:1/none');
     const paid = event('paid', newId('pay'));
