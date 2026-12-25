@@ -1,0 +1,2 @@
+# Shell scripts and the format check break with the line endings of a Windows clone.
+* text=auto eol=lf

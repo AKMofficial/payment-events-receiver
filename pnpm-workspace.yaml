@@ -1,0 +1,6 @@
+# A bad release is usually found within days, so wait a week before installing one.
+minimumReleaseAge: 10080
+# Refuse a version published with weaker proof of origin than an earlier one.
+trustPolicy: no-downgrade
+# No package may run a script during install.
+ignoreScripts: true
